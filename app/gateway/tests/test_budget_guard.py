@@ -958,19 +958,37 @@ MP_PER_PROCESS = 25
 MP_ROUNDS = int(os.environ.get("BUDGET_GUARD_MP_ROUNDS", "10"))
 MP_BUDGET_MICROS = 1_000_000  # default scope budget $1.00
 MP_ESTIMATE_MICROS = 7_000
+# POLICY uses a 0.3s reservation TTL so the expiry tests stay fast. These tests
+# check that concurrent reserves never exceed the budget, not expiry. Under CPU
+# load a round of spawned workers can take longer than 0.3s, and holds that
+# expire mid-round free capacity, so later reserves are allowed again and the
+# count goes past max_allows. Use the production 120s TTL so no held reservation
+# expires while a round is running. Expiry itself is covered separately by
+# test_expired_reservation_is_released and
+# test_expired_reservations_free_budget_for_real_redis_reserve.
+MP_POLICY = POLICY.model_copy(deep=True)
+MP_POLICY.default.reservation_ttl_seconds = 120.0
 
 
-def _mp_reserve_worker(url: str, start_at: float, queue) -> None:
+def _mp_wait_for_start(barrier) -> None:
+    """Block until every worker in the round has connected and is ready.
+
+    The old wall-clock start let workers that were still importing begin late,
+    after earlier workers had already reserved.
+    """
+    barrier.wait(timeout=60)
+
+
+def _mp_reserve_worker(url: str, barrier, queue) -> None:
     """Child process: own event loop, own Redis connection pool, hold reservations."""
 
     async def run() -> list[str]:
         from redis.asyncio import Redis
 
         client = Redis.from_url(url, decode_responses=True, max_connections=MP_PER_PROCESS)
-        guard = InferenceBudgetGuard(POLICY, redis=client, store_timeout_seconds=5.0)
+        guard = InferenceBudgetGuard(MP_POLICY, redis=client, store_timeout_seconds=5.0)
         await client.ping()
-        while time.time() < start_at:
-            await asyncio.sleep(0.001)
+        _mp_wait_for_start(barrier)
 
         async def one() -> str:
             decision, _ = await guard.reserve(
@@ -989,7 +1007,7 @@ def _mp_reserve_worker(url: str, start_at: float, queue) -> None:
     queue.put(asyncio.run(run()))
 
 
-def _mp_settle_worker(url: str, start_at: float, seed: int, queue) -> None:
+def _mp_settle_worker(url: str, barrier, seed: int, queue) -> None:
     """Child process: reserve → (settle | release | abandon) loops; report spend."""
     import random
 
@@ -998,10 +1016,9 @@ def _mp_settle_worker(url: str, start_at: float, seed: int, queue) -> None:
 
         rng = random.Random(seed)
         client = Redis.from_url(url, decode_responses=True, max_connections=MP_PER_PROCESS)
-        guard = InferenceBudgetGuard(POLICY, redis=client, store_timeout_seconds=5.0)
+        guard = InferenceBudgetGuard(MP_POLICY, redis=client, store_timeout_seconds=5.0)
         await client.ping()
-        while time.time() < start_at:
-            await asyncio.sleep(0.001)
+        _mp_wait_for_start(barrier)
         committed = 0
         allows = 0
         errors = 0
@@ -1048,10 +1065,9 @@ def _run_processes(target, args_for) -> list:
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    start_at = time.time() + 2.0
+    barrier = ctx.Barrier(MP_PROCESSES)
     procs = [
-        ctx.Process(target=target, args=(*args_for(i, start_at), queue))
-        for i in range(MP_PROCESSES)
+        ctx.Process(target=target, args=(*args_for(i, barrier), queue)) for i in range(MP_PROCESSES)
     ]
     for proc in procs:
         proc.start()
@@ -1060,6 +1076,53 @@ def _run_processes(target, args_for) -> list:
         proc.join(timeout=30)
         assert proc.exitcode == 0
     return results
+
+
+def test_multiprocess_policy_ttl_covers_round() -> None:
+    """The shared POLICY keeps its short TTL; only the multiprocess workers get a long one."""
+    assert MP_POLICY.default.reservation_ttl_seconds >= 60
+    assert POLICY.default.reservation_ttl_seconds == 0.3
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not REAL_REDIS_URL, reason="needs BUDGET_GUARD_REDIS_URL (real Redis)")
+async def test_expired_reservations_free_budget_for_real_redis_reserve() -> None:
+    """Negative check for the TTL: once held reservations expire, their budget is reusable.
+
+    Fills the budget with held reservations, shows the next reserve is denied,
+    moves the clock past POLICY's 0.3s TTL and shows the same reserve is allowed.
+    """
+    clock = _Clock()
+    guard = await _make_guard("redis", clock_ms=clock)
+    max_allows = MP_BUDGET_MICROS // MP_ESTIMATE_MICROS
+    for _ in range(max_allows):
+        decision, reservation = await guard.reserve(
+            tenant_id="mp-expiry",
+            model="qwen",
+            input_tokens=0,
+            output_tokens=0,
+            estimated_usd=MP_ESTIMATE_MICROS / 1_000_000,
+        )
+        assert decision.decision == "ALLOW" and reservation is not None
+    denied, none = await guard.reserve(
+        tenant_id="mp-expiry",
+        model="qwen",
+        input_tokens=0,
+        output_tokens=0,
+        estimated_usd=MP_ESTIMATE_MICROS / 1_000_000,
+    )
+    assert denied.decision == "DENY" and none is None
+
+    clock.ms += 500  # past the 0.3s reservation TTL
+    allowed, reservation = await guard.reserve(
+        tenant_id="mp-expiry",
+        model="qwen",
+        input_tokens=0,
+        output_tokens=0,
+        estimated_usd=MP_ESTIMATE_MICROS / 1_000_000,
+    )
+    assert allowed.decision == "ALLOW" and reservation is not None
+    await guard.aclose()
 
 
 @pytest.mark.skipif(not REAL_REDIS_URL, reason="needs BUDGET_GUARD_REDIS_URL (real Redis)")
@@ -1071,7 +1134,7 @@ def test_real_redis_multiprocess_reserve_never_overspends() -> None:
     attempts = MP_PROCESSES * MP_PER_PROCESS
     for round_idx in range(MP_ROUNDS):
         sync.flushdb()
-        results = _run_processes(_mp_reserve_worker, lambda i, s: (REAL_REDIS_URL, s))
+        results = _run_processes(_mp_reserve_worker, lambda i, b: (REAL_REDIS_URL, b))
         flat = [o for r in results for o in r]
         allows, denies, errors = flat.count("ALLOW"), flat.count("DENY"), flat.count("ERROR")
         window = sync.hgetall("arp:budget:tenant:mp:window")
@@ -1128,7 +1191,7 @@ def test_real_redis_multiprocess_settle_is_exact() -> None:
     for round_idx in range(MP_ROUNDS):
         sync.flushdb()
         results = _run_processes(
-            _mp_settle_worker, lambda i, s, r=round_idx: (REAL_REDIS_URL, s, r * 100 + i)
+            _mp_settle_worker, lambda i, b, r=round_idx: (REAL_REDIS_URL, b, r * 100 + i)
         )
         expected_committed = sum(r[0] for r in results)
         allows = sum(r[1] for r in results)
