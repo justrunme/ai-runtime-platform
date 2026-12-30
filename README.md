@@ -101,7 +101,7 @@ Design: [docs/budget-guard.md](docs/budget-guard.md) · Evidence: [docs/EVIDENCE
 
 | Runtime path | Production controls | Operational evidence |
 | --- | --- | --- |
-| OpenAI-compatible FastAPI gateway | Health-aware, fallback, canary, cost-aware routing, and governance enforcement | Animated routing demos and local response captures |
+| OpenAI-compatible FastAPI gateway | Health-aware, fallback, canary, cost-aware routing, and governance enforcement | Recorded failover run and local response captures |
 | Inference budget guard | Atomic reserve / settle, fail-closed store errors, per-tenant & per-key budgets | Multiprocess concurrency tests against a real Redis service in CI, negative tests; ASC-shaped decision envelopes |
 | MCP + intent | Governed evaluate-tool then optional Streamable HTTP `tools/call`; `/v1/intent/resolve` | Requires Control Plane unless `MCP_ALLOW_UNGOVERNED` for demos |
 | vLLM and KServe serving examples | GPU scheduling, probes, ServiceMonitor, KEDA queue scaling | Helm, Kustomize, kubeconform, and Docker CI gates |
@@ -141,14 +141,18 @@ Request
 
 The gateway behaves like an inference runtime router, not a static proxy: every request is evaluated against route policy, backend health, latency, fallback protection, and configured model cost.
 
-![Full AI Runtime Platform decision loop](docs/images/runtime-demo/full-runtime-decision-loop.gif)
+![Terminal recording: the primary model is killed, requests move to the fallback, then return after a restart](docs/assets/failover-demo.svg)
 
-| Scenario | What it shows |
+A real run, not an animation: two models served by llama.cpp on a CPU, with the gateway in front. The primary is killed with `kill -9`. Request 3 still tries it and is retried on the fallback, requests 4 and 5 skip it because its health score is 0, and traffic returns once it recovers. Prices are example values from the script. Reproduce it with [`scripts/failover_demo.py`](scripts/failover_demo.py) ([raw recording](docs/assets/failover-demo.cast)).
+
+| Routing mode | What it does |
 | --- | --- |
-| ![Canary routing demo](docs/images/runtime-demo/canary-routing-demo.gif) | Stable `X-Request-ID` based 90/10 canary routing between Qwen and Llama. |
-| ![Fallback routing demo](docs/images/runtime-demo/fallback-routing-demo.gif) | Automatic failover when the primary model backend is unavailable. |
-| ![Health-aware routing demo](docs/images/runtime-demo/health-aware-routing.gif) | Preemptive routing away from a backend with a low health score. |
-| ![Cost-aware routing demo](docs/images/runtime-demo/cost-aware-routing.gif) | Balanced runtime selection using health, latency, and configured token cost. |
+| Canary | Stable `X-Request-ID` based 90/10 canary routing between Qwen and Llama. |
+| Fallback | Automatic failover when the primary model backend is unavailable. |
+| Health-aware | Preemptive routing away from a backend with a low health score. |
+| Cost-aware | Balanced runtime selection using health, latency, and configured token cost. |
+
+Run the other modes locally with the [Compose overlays](docs/demo-flow.md#4-demonstrate-routing-modes).
 
 ```mermaid
 flowchart LR
