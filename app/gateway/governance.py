@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -159,6 +161,18 @@ def _extract_prompt_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def compute_content_digest(payload: dict[str, Any]) -> str:
+    """SHA-256 of everything the model would act on, so an approval covers only that.
+
+    Streaming is a transport choice: an approved request may be retried either way.
+    """
+    content = {
+        key: value for key, value in payload.items() if key not in {"stream", "stream_options"}
+    }
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _client_hint(request: Request, name: str) -> str:
     return request.headers.get(name, "").strip()
 
@@ -257,6 +271,7 @@ def build_evaluate_payload(
         "model_revision": str(model_revision or ""),
         "model_artifact_digest": str(model_digest or ""),
         "prompt_text": _extract_prompt_text(payload),
+        "content_digest": compute_content_digest(payload),
         "agent": str(identity.claims.get("agent") or "")
         if identity.claims
         else (_client_hint(request, "x-ai-agent") if is_trusted_proxy_enabled() else ""),
