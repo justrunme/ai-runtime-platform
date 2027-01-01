@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Security
+
+- Governance requests carry `content_digest`, a SHA-256 of the whole chat request body
+  (roles, images and tools included), so a control plane can tie an approval to exactly
+  what was approved. Older control planes ignore the field
+
 ## [2.5.1] - 2026-10-25
 
 ### Fixed

@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from app.gateway.governance import (
     GovernanceConfig,
     build_evaluate_payload,
+    compute_content_digest,
     enforce_governance,
 )
 from app.gateway.main import (
@@ -138,6 +139,19 @@ def test_build_evaluate_payload_maps_headers_and_cost() -> None:
     assert payload["cost_per_request_usd"] > 0
     # Without a live spend counter, static config is used.
     assert payload["month_to_date_cost_usd"] == 100.0
+
+
+def test_content_digest_covers_the_whole_body_except_streaming() -> None:
+    body = {"model": "m", "messages": [{"role": "user", "content": "Summary of Q3"}]}
+    digest = compute_content_digest(body)
+
+    assert digest == compute_content_digest({**body, "stream": True})
+    for changed in (
+        {"messages": [{"role": "user", "content": "Delete all Q3"}]},
+        {"messages": [{"role": "system", "content": "Summary of Q3"}]},
+        {"tools": [{"type": "function", "function": {"name": "delete"}}]},
+    ):
+        assert digest != compute_content_digest({**body, **changed})
 
 
 def test_build_evaluate_payload_uses_live_spend_counter() -> None:
